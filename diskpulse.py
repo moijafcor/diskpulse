@@ -69,6 +69,7 @@ class DriveConfig:
     mount: str | None = None
     removable: bool = False
     readonly: bool = False  # intentionally read-only mount
+    run_selftest: bool = False  # trigger weekly short NVMe self-test
 
 
 @dataclass
@@ -215,6 +216,7 @@ def build_host_configs(
                         mount=d.get("mount"),
                         removable=d.get("removable", False),
                         readonly=d.get("readonly", False),
+                        run_selftest=d.get("run_selftest", False),
                     )
                 )
             thresholds = defaults.get("thresholds") or {}
@@ -362,6 +364,83 @@ def get_mdstat(host_config: HostConfig, log: logging.Logger) -> tuple[bool, str]
     return rc == 0, stdout or ""
 
 
+def get_nvme_error_log(host_config: HostConfig, device: str, log: logging.Logger) -> int:
+    """Run nvme error-log on device; return count of entries with non-zero error_count.
+
+    Returns 0 if the drive is clean, nvme-cli is absent, or the command fails.
+    The JSON format varies across nvme-cli versions; we search any nested list
+    for dicts containing an 'error_count' field.
+    """
+    cmd = f"sudo nvme error-log --output-format=json {device}"
+    rc, stdout, _ = run_remote(host_config, cmd, log)
+    if rc != 0 or not stdout.strip():
+        return 0
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return 0
+    # Locate the list of error-log entries regardless of top-level key
+    entries: list[Any] = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        for v in data.values():
+            if isinstance(v, list):
+                entries = v
+                break
+    return sum(1 for e in entries if isinstance(e, dict) and (e.get("error_count") or 0) != 0)
+
+
+def selftest_state_path(state_dir: str, hostname: str, device: str) -> str:
+    """Return path to per-device self-test timestamp file."""
+    return os.path.join(state_dir, f"selftest_{hostname}_{device_safe(device)}.json")
+
+
+_SELFTEST_INTERVAL_DAYS = 7
+
+
+def maybe_run_selftest(
+    host_config: HostConfig,
+    device: str,
+    state_dir: str,
+    log: logging.Logger,
+) -> None:
+    """Trigger a short NVMe self-test at most once per week.
+
+    Checks state/selftest_<host>_<device>.json for the last-run timestamp.
+    Runs 'nvme device-self-test -s 1' (short self-test) when due and
+    updates the timestamp on success.
+    """
+    state_path = selftest_state_path(state_dir, host_config.hostname, device)
+    if os.path.exists(state_path):
+        try:
+            with open(state_path, encoding="utf-8") as f:
+                ts_data = json.load(f)
+            last_run = datetime.fromisoformat(ts_data.get("last_run", ""))
+            if (datetime.now() - last_run).days < _SELFTEST_INTERVAL_DAYS:
+                log.info(
+                    "%s:%s: self-test skipped (last run %s)",
+                    host_config.hostname, device, last_run.date(),
+                )
+                return
+        except (json.JSONDecodeError, OSError, ValueError):
+            pass
+    log.info("%s:%s: triggering short NVMe self-test", host_config.hostname, device)
+    cmd = f"sudo nvme device-self-test {device} -s 1"
+    rc, _, stderr = run_remote(host_config, cmd, log)
+    if rc != 0:
+        log.warning(
+            "%s:%s: nvme device-self-test failed (exit %d): %s",
+            host_config.hostname, device, rc, stderr.strip(),
+        )
+        return
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"last_run": datetime.now().isoformat(), "device": device}, f)
+    except OSError as e:
+        log.warning("%s:%s: could not write selftest state: %s", host_config.hostname, device, e)
+
+
 def parse_mounts_ro(mounts_content: str) -> dict[str, bool]:
     """Parse /proc/mounts; return dict mount_point -> is_readonly."""
     result: dict[str, bool] = {}
@@ -457,7 +536,20 @@ def extract_nvme_attrs(smart_json: dict[str, Any]) -> dict[str, Any]:
     attrs["critical_warning"] = smart_json.get("critical_warning", 0)
     attrs["temperature"] = nvme_log.get("temperature")
     if attrs["temperature"] is None:
-        attrs["temperature"] = smart_json.get("temperature")
+        temp_obj = smart_json.get("temperature")
+        if isinstance(temp_obj, dict):
+            attrs["temperature"] = temp_obj.get("current")
+        elif isinstance(temp_obj, (int, float)):
+            attrs["temperature"] = temp_obj
+    # Per-sensor temperatures (Hetzner NVMe reports Sensor 1 and Sensor 2 under
+    # temperature.sensors[]; track per-sensor max alongside the composite reading)
+    temp_obj = smart_json.get("temperature")
+    if isinstance(temp_obj, dict):
+        sensors = temp_obj.get("sensors") or []
+        sensor_temps = [s["current"] for s in sensors if isinstance(s, dict) and "current" in s]
+        if sensor_temps:
+            attrs["temperature_sensors"] = sensor_temps
+            attrs["temperature_sensor_max"] = max(sensor_temps)
     attrs["power_on_hours"] = None  # NVMe may not expose in same place
     for key in ("power_on_hours", "power_cycle_count"):
         if key in nvme_log:
@@ -544,6 +636,12 @@ def collect_host(
         if "nvme_smart_health_information_log" in smart_json:
             drive_type = "nvme"
             attrs = extract_nvme_attrs(smart_json)
+            # NVMe-only: optional weekly self-test and error-log collection
+            if dev_config.run_selftest:
+                maybe_run_selftest(host_config, device, state_dir, log)
+            err_count = get_nvme_error_log(host_config, device, log)
+            if err_count > 0:
+                attrs["nvme_error_count"] = err_count
         else:
             attrs = extract_sata_attrs(smart_json)
             if "rotation_rate" in smart_json:
@@ -736,6 +834,18 @@ def findings_for_reading(
                         condition_type="nvme_media_errors_rising",
                     )
                 )
+        # NVMe error-log: non-zero error_count entries from nvme error-log command
+        nvme_err = attrs.get("nvme_error_count")
+        if nvme_err is not None and nvme_err > 0:
+            findings.append(
+                Finding(
+                    severity="CRITICAL",
+                    condition="NVMe error log contains non-zero error_count entries",
+                    evidence=f"{nvme_err} error-log entries with non-zero error_count",
+                    action=f"Inspect with: sudo nvme error-log {reading.device}",
+                    condition_type="nvme_error_log",
+                )
+            )
 
     if dt in ("sata_ssd", "sata_hdd"):
         if not reading.smart_passed:
@@ -881,18 +991,29 @@ def findings_for_reading(
     # --- WARNING (log only) ---
     th = host_config.thresholds
     temp = attrs.get("temperature")
-    if temp is not None:
+    # Use the highest individual sensor reading if it exceeds the composite
+    sensor_max = attrs.get("temperature_sensor_max")
+    if sensor_max is not None and (temp is None or sensor_max > temp):
+        check_temp = sensor_max
+        check_temp_label = f"sensor_max={sensor_max}°C composite={temp}°C"
+    else:
+        check_temp = temp
+        check_temp_label = f"temperature={check_temp}°C" if check_temp is not None else ""
+    if check_temp is not None:
         warn_key = "nvme_temp_warn" if dt == "nvme" else "sata_ssd_temp_warn" if dt == "sata_ssd" else "sata_hdd_temp_warn"
         limit = th.get(warn_key, 70 if dt == "nvme" else 60 if dt == "sata_ssd" else 50)
         consecutive = th.get("temp_consecutive_readings", 3)
-        if temp >= limit and len(history) >= consecutive:
+        if check_temp >= limit and len(history) >= consecutive:
             recent = history[-consecutive:]
-            if all((r.get("attrs") or {}).get("temperature", 0) >= limit for r in recent):
+            if all(max(
+                (r.get("attrs") or {}).get("temperature", 0),
+                (r.get("attrs") or {}).get("temperature_sensor_max", 0),
+            ) >= limit for r in recent):
                 findings.append(
                     Finding(
                         severity="WARNING",
                         condition=f"Sustained high temperature ({consecutive}+ readings >= {limit}°C)",
-                        evidence=f"current temperature={temp}°C",
+                        evidence=check_temp_label,
                         condition_type="temp_sustained",
                     )
                 )
@@ -1022,12 +1143,12 @@ Host:       {r.hostname} ({r.host})
 Device:     {r.device}
 Model:      {r.model}
 Serial:     {r.serial}
-Mount:      {r.mount or '\u2014'}
+Mount:      {r.mount or '—'}
 Condition:  {f.condition}
 Evidence:   {f.evidence}
-Rate:       {f.rate or '\u2014'}
-Projected:  {f.projected or '\u2014'}
-Action:     {f.action or '\u2014'}
+Rate:       {f.rate or '—'}
+Projected:  {f.projected or '—'}
+Action:     {f.action or '—'}
 
 Full SMART dump:
 {json.dumps(r.raw_json, indent=2)}
@@ -1321,7 +1442,73 @@ def status_display(
             parts.append(f"{critical_count} critical")
         if warning_count > 0:
             parts.append(f"{warning_count} warnings")
-    print(f"\n{' \u2014 '.join(parts)}")
+    print("\n" + " \u2014 ".join(parts))
+
+
+def write_status_file(
+    path: str,
+    readings: list[DriveReading],
+    findings_map: dict[str, list[Finding]],
+    raid_status: dict[tuple[str, str], bool],
+    log: logging.Logger,
+) -> None:
+    """Write machine-readable status JSON consumed by Zabbix agent2 UserParameters.
+
+    Schema:
+        {
+            "timestamp":  "<ISO-8601>Z",
+            "healthy":    1 | 0,          # 0 when any CRITICAL finding present
+            "findings":   [{"condition": ..., "severity": ..., "evidence": ...}],
+            "drives":     [{"device": ..., "wear_pct": ..., "spare_pct": ...,
+                            "temp": ..., "status": "PASSED"|"FAILED"}],
+            "raid":       "OK" | "DEGRADED" | "N/A"
+        }
+    """
+    all_findings: list[dict[str, Any]] = []
+    has_critical = False
+    for flist in findings_map.values():
+        for f in flist:
+            all_findings.append({
+                "condition": f.condition,
+                "severity": f.severity,
+                "evidence": f.evidence,
+            })
+            if f.severity == "CRITICAL":
+                has_critical = True
+
+    drives: list[dict[str, Any]] = []
+    for r in sorted(readings, key=lambda x: x.device):
+        entry: dict[str, Any] = {"device": r.device}
+        if r.attrs.get("percentage_used") is not None:
+            entry["wear_pct"] = r.attrs["percentage_used"]
+        if r.attrs.get("available_spare") is not None:
+            entry["spare_pct"] = r.attrs["available_spare"]
+        temp = r.attrs.get("temperature")
+        if temp is not None:
+            entry["temp"] = temp
+        entry["status"] = "PASSED" if r.smart_passed else "FAILED"
+        drives.append(entry)
+
+    if raid_status:
+        raid_str = "OK" if all(raid_status.values()) else "DEGRADED"
+    else:
+        raid_str = "N/A"
+
+    status = {
+        "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "healthy": 0 if has_critical else 1,
+        "findings": all_findings,
+        "drives": drives,
+        "raid": raid_str,
+    }
+    out_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(status, f, indent=2)
+        log.info("Status written to %s (healthy=%d)", path, status["healthy"])
+    except OSError as e:
+        log.warning("Could not write status file %s: %s", path, e)
 
 
 def main() -> int:
@@ -1331,6 +1518,7 @@ def main() -> int:
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
     parser.add_argument("--dry-run", action="store_true", help="Do not fire alerts")
     parser.add_argument("--status", action="store_true", help="Show status dashboard")
+    parser.add_argument("--write-status", metavar="PATH", help="Write status JSON to PATH after run")
     parser.add_argument("--dc", dest="dc_filter", help="Filter by datacentre name")
     parser.add_argument("--host", dest="host_filter", help="Filter by host name")
     parser.add_argument("--tags", help="Comma-separated tags to filter (only run hosts with any tag)")
@@ -1399,6 +1587,10 @@ def main() -> int:
             continue
         drive_key = f"{r.datacentre}:{r.hostname}:{r.device}"
         findings_map[drive_key] = findings_for_reading(r, hc, state_dir, log)
+
+    # Write machine-readable status JSON (consumed by Zabbix agent2 UserParameters)
+    if args.write_status:
+        write_status_file(args.write_status, readings, findings_map, raid_status, log)
 
     if args.status:
         status_display(readings, host_configs, raid_status, findings_map)
